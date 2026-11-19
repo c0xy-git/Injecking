@@ -1,0 +1,12 @@
+build/
+target/
+out/
+*.class
+.DS_Store
+.idea/
+.vscode/
+reports/
+work/
+outputs/
+__pycache__/
+*.pyc
