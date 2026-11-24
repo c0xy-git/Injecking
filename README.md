@@ -28,7 +28,7 @@
 
 ## 서비스 소개
 
-INJACKING은 Java 코드와 MyBatis XML 매퍼에서 SQL Injection 위험 후보를 검사하는 로컬 정적 분석 도구입니다. 결과에는 위험 위치, 판단 근거, 개선 방향이 포함됩니다.
+INJACKING은 Java 코드와 MyBatis XML에서 SQL Injection 위험 후보를 찾아 원본 코드와 수정 예시를 비교하는 로컬 정적 분석 도구입니다.
 
 ## 시작하기
 

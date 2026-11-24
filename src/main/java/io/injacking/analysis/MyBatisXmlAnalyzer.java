@@ -84,7 +84,7 @@ public final class MyBatisXmlAnalyzer {
                                     structural ? "MyBatis SQL 구조의 동적 삽입" : "MyBatis ${} 직접 문자열 치환",
                                     "mapper " + element + " [" + Objects.toString(statementId, "이름 없음") + "]의 " + matcher.group()
                                             + "는 SQL에 그대로 삽입됩니다. 외부 입력이 전달되는지 검토해야 합니다.",
-                                    recommendation, original, "",
+                                    recommendation, original, suggestion(original, key, structural, clause),
                                     List.of("MyBatis mapper XML", "SQL 구문: " + element + " / " + Objects.toString(statementId, ""),
                                             matcher.group() + " → SQL 직접 치환"), startLine));
                             emitted++;
@@ -108,6 +108,44 @@ public final class MyBatisXmlAnalyzer {
             issues.add(new ScanIssue(file, "XML 분석 실패: " + ex.getMessage()));
         }
         return new AnalysisResult(findings, issues);
+    }
+
+    private static String suggestion(String original, String key, boolean structural, String clause) {
+        if (structural && Set.of("WHERE", "ON", "HAVING", "AND", "OR", "SET").contains(clause)) {
+            return "<!-- 수정 예시: SQL 조건·대입 구문은 고정된 템플릿만 선택하세요. -->\n"
+                    + "<!-- 실제 스키마와 기존 SQL 의미에 맞게 조정할 조각입니다. 값만 #{}로 바인딩합니다. -->\n"
+                    + (clause.equals("SET")
+                    ? "<choose>\n  <when test=\"fieldChoice == 'price'\">price = #{price}</when>\n  <otherwise>title = #{title}</otherwise>\n</choose>"
+                    : "<choose>\n  <when test=\"filterChoice == 'price'\">price &gt;= #{minPrice}</when>\n  <otherwise>title = #{title}</otherwise>\n</choose>");
+        }
+        if (structural && Set.of("FROM", "JOIN", "INTO", "UPDATE").contains(clause)) {
+            return "<!-- 수정 예시: 테이블명은 바인딩할 수 없습니다. 실제 허용 테이블만 선택하세요. -->\n"
+                    + "<!-- 기존 SQL의 동적 테이블명 위치에 넣는 조각입니다. -->\n<choose>\n"
+                    + "  <when test=\"tableChoice == 'archive'\">archived_products</when>\n"
+                    + "  <otherwise>products</otherwise>\n</choose>";
+        }
+        if (structural && !clause.equals("ORDER BY")) {
+            return "<!-- 수정 예시: SQL 구조는 #{}로 바인딩하지 말고 고정된 조각으로 제한하세요. -->\n"
+                    + "<!-- 기존 SQL에 맞춰 파라미터·허용 조각을 정하세요. 전체 쿼리의 대체 코드가 아닙니다. -->\n<choose>\n"
+                    + "  <when test=\"fieldChoice == 'price'\">price</when>\n"
+                    + "  <otherwise>title</otherwise>\n</choose>";
+        }
+        if (structural) return "<!-- 수정 예시: 파라미터 이름과 허용 컬럼을 실제 서비스에 맞게 조정하세요. -->\n"
+                + "<!-- 값 조건은 #{keyword} 등으로 별도 바인딩합니다. -->\n"
+                + "ORDER BY\n<choose>\n  <when test=\"sort == 'price'\">price</when>\n"
+                + "  <when test=\"sort == 'title'\">title</when>\n  <otherwise>created_at</otherwise>\n</choose>\n"
+                + "<choose>\n  <when test=\"direction == 'asc'\">ASC</when>\n  <otherwise>DESC</otherwise>\n</choose>";
+        String token = "${" + key + "}";
+        if (original.contains("'%" + token + "%'") && key.matches("[a-zA-Z_][a-zA-Z0-9_.]*")) {
+            String bindName = key.replace('.', '_') + "Pattern";
+            String replaced = original.replace("'%" + token + "%'", "#{" + bindName + "}");
+            int at = replaced.indexOf('>') + 1;
+            return "<!-- 수정 예시: 검색 파라미터의 null 처리도 확인하세요. -->\n" + replaced.substring(0, at)
+                    + "\n  <bind name=\"" + bindName + "\" value=\"'%' + " + key + " + '%'\" />" + replaced.substring(at);
+        }
+        return "<!-- 수정 예시: 다른 ${} 항목도 각각 검토하세요. -->\n" + original
+                .replace("'" + token + "'", "#{" + key + "}")
+                .replace(token, "#{" + key + "}");
     }
 
     private static String lastClause(String before) {

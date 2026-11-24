@@ -1449,7 +1449,7 @@ public final class JavaSqlAnalyzer {
             if (!resolvedReceiver) reason += " 호출 객체의 타입을 확인하지 못했으므로 실제 DB 호출인지 추가로 확인하세요.";
             findings.add(new Finding(rule, Severity.HIGH, resolvedReceiver && !sql.trace().isEmpty() ? Confidence.HIGH : Confidence.MEDIUM,
                     file, line(call), column(call), endLine(snippet), order ? "동적 정렬 / 식별자 삽입" : identifier ? "동적 SQL 식별자 / 구문 삽입" : "SQL 문자열에 동적 값 삽입",
-                    reason, recommendation, context.code(), "", trace, context.startLine()));
+                    reason, recommendation, context.code(), suggestion(sql, call, order, identifier), trace, context.startLine()));
         }
 
         private void addMyBatis(AnnotationTree annotation, Value sql) {
@@ -1457,13 +1457,26 @@ public final class JavaSqlAnalyzer {
             boolean identifier = dynamicIdentifier(sql.text());
             String rule = order ? "MYBATIS-DYNAMIC-ORDER" : identifier ? "MYBATIS-DYNAMIC-IDENTIFIER" : "MYBATIS-RAW-SUBSTITUTION";
             if (!emitted.add(rule + ":" + start(annotation))) return;
+            String suggested = order
+                    ? "// 수정 예시: 정렬은 서버에서 허용한 고정 SQL로 선택하세요.\n"
+                    + "// 예: sort=price → ORDER BY price, sort=recent → ORDER BY created_at\n"
+                    + "// 사용자 입력 ${sort}를 그대로 전달하지 마세요.\n"
+                    + "// 검색 조건은 #{keyword}처럼 바인딩합니다."
+                    : identifier ? "// 수정 예시: 허용한 고정 SQL을 가진 Mapper 메서드를 선택하세요.\n"
+                    + "// 테이블·열·조건 구문에는 #{}를 사용할 수 없습니다.\n"
+                    + "@Select(\"SELECT * FROM products WHERE title LIKE #{pattern}\")\n"
+                    + "// 호출부에서 pattern = \"%\" + keyword + \"%\"로 구성해 전달하세요."
+                    : "// 수정 예시: 값 바인딩으로 변경 (SQL 식별자에는 적용 불가)\n"
+                    + "// LIKE의 % 패턴은 호출부에서 값에 더해 전달하세요.\n"
+                    + MYBATIS.matcher(extract(annotation).replaceAll("'[^']*\\$\\{([^}]+)}[^']*'", "#{$1}"))
+                            .replaceAll("#{$1}");
             findings.add(new Finding(rule, Severity.HIGH, Confidence.HIGH, file, line(annotation), column(annotation),
                     endLine(annotation), order ? "MyBatis 동적 정렬 삽입" : identifier ? "MyBatis 동적 SQL 식별자 삽입" : "MyBatis ${} 원문 치환",
                     "MyBatis ${...}는 값을 SQL 원문에 그대로 삽입합니다. 외부 입력이 전달되는지 확인해야 합니다.",
                     order ? "정렬 열과 방향은 허용 목록으로 고정 SQL을 선택하세요. 식별자에는 #{}를 사용할 수 없습니다."
                             : identifier ? "테이블·열과 SQL 구문은 허용 목록으로 고정 SQL을 선택하세요. 식별자에는 #{}를 사용할 수 없습니다. 조건 값은 별도로 바인딩하세요."
                             : "값에는 #{...} 매개변수 바인딩을 사용하세요. 문자열 따옴표를 제거하고 LIKE 패턴은 바인딩 값에서 구성하세요.",
-                    extract(annotation), "", List.of(line(annotation) + "행: MyBatis SQL 애너테이션 ${} 확인"), line(annotation)));
+                    extract(annotation), suggested, List.of(line(annotation) + "행: MyBatis SQL 애너테이션 ${} 확인"), line(annotation)));
         }
 
         private boolean dynamicOrdering(Value sql) {
@@ -1480,6 +1493,105 @@ public final class JavaSqlAnalyzer {
                     .matcher(sql).find()
                     || Pattern.compile("(?is)\\bSELECT\\s+(?:(?!\\bFROM\\b).)*,\\s*\\$\\{").matcher(sql).find()
                     || sql.stripLeading().startsWith("${");
+        }
+
+        private String suggestion(Value sql, MethodInvocationTree call, boolean order, boolean identifier) {
+            if (order) return "// 수정 예시: 실제 열 이름·입력 변수에 맞춰 적용하세요.\n"
+                    + "String sortColumn = switch (sortKey) {\n"
+                    + "    case \"price\" -> \"price\";\n"
+                    + "    case \"title\" -> \"title\";\n"
+                    + "    default -> \"created_at\";\n"
+                    + "};\n"
+                    + "String direction = \"asc\".equalsIgnoreCase(sortDirection) ? \"ASC\" : \"DESC\";\n"
+                    + "String sql = \"SELECT * FROM products WHERE title LIKE ? ORDER BY \"\n"
+                    + "        + sortColumn + \" \" + direction;\n"
+                    + "try (PreparedStatement ps = connection.prepareStatement(sql)) {\n"
+                    + "    ps.setString(1, \"%\" + keyword + \"%\");\n"
+                    + "    try (ResultSet rs = ps.executeQuery()) {\n"
+                    + "        // 결과 처리\n"
+                    + "    }\n"
+                    + "}";
+            if (identifier) return "// 수정 예시: 실제 허용 대상에 맞는 고정 SQL만 선택하세요.\n"
+                    + "// 테이블·열·SQL 구문 자체를 ?로 바인딩하지 않습니다.\n"
+                    + "String sql = switch (queryKey) {\n"
+                    + "    case \"products\" -> \"SELECT * FROM products WHERE title LIKE ?\";\n"
+                    + "    case \"posts\" -> \"SELECT * FROM posts WHERE title LIKE ?\";\n"
+                    + "    default -> throw new IllegalArgumentException(\"허용되지 않은 조회 대상\");\n"
+                    + "};\n"
+                    + "try (PreparedStatement ps = connection.prepareStatement(sql)) {\n"
+                    + "    ps.setString(1, \"%\" + keyword + \"%\");\n"
+                    + "    try (ResultSet rs = ps.executeQuery()) {\n"
+                    + "        // 결과 처리\n"
+                    + "    }\n"
+                    + "}";
+            Parameterized query = parameterize(sql);
+            if (sql.parts().stream().noneMatch(p -> !p.dynamic() && SQL_START.matcher(p.text()).matches())) return "// 수정 예시: 호출 경계에서 SQL과 값의 전달 경로를 확인하세요.\n"
+                    + "String sql = \"SELECT * FROM products WHERE title = ?\";\n"
+                    + "try (PreparedStatement ps = connection.prepareStatement(sql)) {\n"
+                    + "    ps.setString(1, keyword);\n"
+                    + "    try (ResultSet rs = ps.executeQuery()) {\n"
+                    + "        // 결과 처리\n"
+                    + "    }\n"
+                    + "}";
+            String receiver = receiver(call) == null ? "jdbcTemplate" : receiver(call).toString();
+            String type = inferredType(receiver(call));
+            if (type.contains("Jdbc") && !type.contains("NamedParameter")) {
+                return "// 수정 예시: 선택한 API 오버로드·결과 매핑에 맞춰 적용하세요.\n"
+                        + "String sql = \"" + javaEscape(query.sql) + "\";\n"
+                        + receiver + "." + (methodName(call).equals("update") ? "update" : "query") + "(sql, "
+                        + (methodName(call).equals("update") ? "" : "rowMapper, ") + String.join(", ", query.bindings) + ");";
+            }
+            if (type.endsWith("EntityManager") || type.endsWith("Session")) {
+                String jpql = query.sql;
+                for (int i = 0; i < query.bindings.size(); i++) jpql = jpql.replaceFirst("\\?", ":value" + (i + 1));
+                StringBuilder result = new StringBuilder("// 수정 예시: 쿼리 종류와 결과 타입에 맞춰 적용하세요.\nvar query = ")
+                        .append(receiver).append('.').append(methodName(call)).append("(\"").append(javaEscape(jpql)).append("\");\n");
+                for (int i = 0; i < query.bindings.size(); i++) result.append("query.setParameter(\"value").append(i + 1)
+                        .append("\", ").append(query.bindings.get(i)).append(");\n");
+                return result.append("// query.getResultList() 또는 query.executeUpdate() 호출").toString();
+            }
+            StringBuilder result = new StringBuilder("// 수정 예시: 실제 Connection·값 타입·결과 처리에 맞춰 적용하세요.\n")
+                    .append("String sql = \"").append(javaEscape(query.sql)).append("\";\n")
+                    .append("try (PreparedStatement ps = connection.prepareStatement(sql)) {\n");
+            for (int i = 0; i < query.bindings.size(); i++) result.append("    ps.setObject(").append(i + 1).append(", ")
+                    .append(query.bindings.get(i)).append(");\n");
+            boolean update = Set.of("executeUpdate", "executeLargeUpdate", "addBatch").contains(methodName(call))
+                    || Pattern.compile("(?is)^\\s*(INSERT|UPDATE|DELETE|MERGE)\\b").matcher(query.sql).find();
+            if (update) result.append("    ps.executeUpdate();\n");
+            else result.append("    try (ResultSet rs = ps.executeQuery()) {\n        // 결과 처리\n    }\n");
+            return result.append('}').toString();
+        }
+
+        private record Parameterized(String sql, List<String> bindings) {}
+        private Parameterized parameterize(Value value) {
+            List<String> expressions = new ArrayList<>(); StringBuilder raw = new StringBuilder();
+            for (Part p : value.parts) {
+                if (p.dynamic) { raw.append("__IJ").append(expressions.size()).append("__"); expressions.add(p.text); }
+                else raw.append(p.text);
+            }
+            Pattern pieces = Pattern.compile("'((?:''|[^'])*)'|__IJ(\\d+)__");
+            Pattern marker = Pattern.compile("__IJ(\\d+)__");
+            Matcher matcher = pieces.matcher(raw); StringBuilder sql = new StringBuilder(); List<String> bindings = new ArrayList<>(); int offset = 0;
+            while (matcher.find()) {
+                sql.append(raw, offset, matcher.start());
+                if (matcher.group(2) != null) {
+                    bindings.add(expressions.get(Integer.parseInt(matcher.group(2)))); sql.append('?');
+                } else {
+                    Matcher embedded = marker.matcher(matcher.group(1));
+                    if (!embedded.find()) sql.append(matcher.group());
+                    else {
+                        embedded.reset(); String content = matcher.group(1); List<String> terms = new ArrayList<>(); int pos = 0;
+                        while (embedded.find()) {
+                            if (embedded.start() > pos) terms.add("\"" + javaEscape(content.substring(pos, embedded.start()).replace("''", "'")) + "\"");
+                            terms.add("String.valueOf(" + expressions.get(Integer.parseInt(embedded.group(1))) + ")"); pos = embedded.end();
+                        }
+                        if (pos < content.length()) terms.add("\"" + javaEscape(content.substring(pos).replace("''", "'")) + "\"");
+                        bindings.add(String.join(" + ", terms)); sql.append('?');
+                    }
+                }
+                offset = matcher.end();
+            }
+            sql.append(raw.substring(offset)); return new Parameterized(sql.toString(), bindings);
         }
 
         private Tree enclosingStatement(Tree fallback) {
