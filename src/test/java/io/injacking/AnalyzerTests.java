@@ -175,6 +175,7 @@ public final class AnalyzerTests {
         test("MyBatis annotation interpolation", () -> risky("import org.apache.ibatis.annotations.Select; interface Example { @Select(\"SELECT * FROM products WHERE title='${keyword}'\") Object search(String keyword); }"));
         test("MyBatis annotation binding is safe", () -> safe("import org.apache.ibatis.annotations.Select; interface Example { @Select(\"SELECT * FROM products WHERE title=#{keyword}\") Object search(String keyword); }"));
         test("MyBatis table interpolation requires allowlists", AnalyzerTests::annotationTableName);
+        test("MyBatis value suggestion removes SQL quotes", AnalyzerTests::annotationValueSuggestion);
         test("Source location and review content", AnalyzerTests::sourceLocation);
         test("Review snippet preserves construction and sink locations", AnalyzerTests::sourceContext);
         test("Malformed Java reports analysis issues", () -> require(!java("class Example { void broken( { }").issues().isEmpty(), "Parse errors must be visible"));
@@ -299,6 +300,14 @@ public final class AnalyzerTests {
         }
     }
 
+    private static void annotationValueSuggestion() {
+        List<Finding> findings = java("import org.apache.ibatis.annotations.Select; interface Example { @Select(\"SELECT * FROM products WHERE title='${keyword}'\") Object search(String keyword); }").findings();
+        require(!findings.isEmpty(), "Quoted interpolation must be flagged");
+        String suggestion = findings.get(0).suggestedCode();
+        require(suggestion.contains("#{keyword}"), "Suggestion must bind the value");
+        require(!suggestion.contains("'#{keyword}'"), "SQL quotes around parameter binding must be removed");
+    }
+
     private static void sourceLocation() {
         String source = """
             import java.sql.*;
@@ -313,7 +322,7 @@ public final class AnalyzerTests {
         require(finding.originalStartLine() == 4, "Direct SQL snippet must begin at its sink line");
         require(finding.column() > 0 && finding.endLine() >= finding.line(), "Invalid source range");
         require(source.contains(finding.originalCode()), "Original code should be an exact source substring");
-        require(!finding.reason().isBlank() && !finding.recommendation().isBlank(), "Review information is missing");
+        require(!finding.reason().isBlank() && !finding.recommendation().isBlank() && !finding.suggestedCode().isBlank(), "Review information is missing");
     }
 
     private static void sourceContext() {
@@ -412,6 +421,7 @@ public final class AnalyzerTests {
         AnalysisResult result = xml("<mapper><select id=\"x\">SELECT * FROM products WHERE sort_order=${sortOrder}</select></mapper>");
         require(result.findings().size() == 1, "The raw value must be reported");
         require(result.findings().get(0).ruleId().equals("MYBATIS-SUBSTITUTION"), "A value named sortOrder is still a data value");
+        require(result.findings().get(0).suggestedCode().contains("#{sortOrder}"), "Use binding for the sort_order value");
     }
 
     private static void xmlMixedEncoding() {

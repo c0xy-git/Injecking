@@ -53,4 +53,4 @@ ScanReport report = new ProjectScanner().scan(
 
 `findings` 항목은 `ruleId`, `severity`, `confidence`, `file`, `line`, `column`, `endLine`, `originalStartLine`, `title`, `reason`, `recommendation`, `originalCode`, `suggestedCode`, `trace`를 포함합니다. 줄 번호와 열 번호는 1부터 시작하고, `trace`는 값의 추적 경로를 담은 문자열 배열입니다. `confidence`는 코드 패턴 판단에 대한 신뢰도입니다.
 
-`suggestedCode`는 빈 문자열입니다. 개선 방향은 `recommendation`에서 확인할 수 있습니다.
+`suggestedCode`에는 생성된 수정 예시가 들어갑니다. 예시는 실제 프로젝트에 맞춰 검토 후 적용합니다.

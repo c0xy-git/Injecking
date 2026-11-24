@@ -67,7 +67,9 @@ public final class ReportExporter {
                     .append("</small><h2>").append(h(f.title())).append("</h2><small>").append(h(f.file().toString())).append(':').append(f.line())
                     .append("</small><p>").append(h(f.reason())).append("</p><p>").append(h(f.recommendation())).append("</p><ol>");
             for (String trace : f.trace()) b.append("<li>").append(h(trace)).append("</li>");
-            b.append("</ol><pre>").append(h(f.originalCode())).append("</pre></article>");
+            b.append("</ol><div class=\"diff\"><div><strong>현재 코드</strong><pre class=\"before\">").append(h(f.originalCode()))
+                    .append("</pre></div><div><strong>수정 예시 · 검토 후 적용</strong><pre class=\"after\">").append(h(f.suggestedCode()))
+                    .append("</pre></div></div></article>");
         }
         if (!r.issues().isEmpty()) {
             b.append("<section class=\"summary\"><h2>분석 알림</h2><ul>");
