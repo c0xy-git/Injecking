@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="demo.vulnerable.ProductMapper">
+    <!-- ${}는 바인딩이 아닌 SQL 문자열 치환입니다. -->
+    <select id="search" resultType="map">
+        SELECT id, title, price FROM products
+        WHERE title LIKE CONCAT('%', '${keyword}', '%')
+    </select>
+    <select id="list" resultType="map">
+        SELECT id, title, price FROM products ORDER BY ${sortField} ${direction}
+    </select>
+</mapper>

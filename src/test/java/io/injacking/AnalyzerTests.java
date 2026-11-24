@@ -2,6 +2,7 @@ package io.injacking;
 
 import io.injacking.analysis.AnalysisResult;
 import io.injacking.analysis.JavaSqlAnalyzer;
+import io.injacking.analysis.MyBatisXmlAnalyzer;
 import io.injacking.analysis.ProjectScanner;
 import io.injacking.model.Confidence;
 import io.injacking.model.Finding;
@@ -186,6 +187,20 @@ public final class AnalyzerTests {
             require(result.issues().stream().anyMatch(i -> i.message().contains("분석 연산 제한")), "Expansion limits must be disclosed");
             require(!result.findings().isEmpty(), "Findings before the limit should be preserved");
         });
+        test("MyBatis XML raw interpolation", () -> require(!xml("<mapper namespace=\"Example\"><select id=\"search\">SELECT * FROM products WHERE title='${keyword}'</select></mapper>").findings().isEmpty(), "${keyword} must be detected"));
+        test("MyBatis XML binding is safe", () -> require(xml("<mapper namespace=\"Example\"><select id=\"search\">SELECT * FROM products WHERE title=#{keyword}</select></mapper>").findings().isEmpty(), "#{} must not be flagged"));
+        test("Standard MyBatis DOCTYPE works offline", AnalyzerTests::mapperDoctype);
+        test("Non-mapper XML is ignored", () -> require(xml("<project><properties><version>${release}</version></properties></project>").findings().isEmpty(), "Maven placeholders are not MyBatis SQL"));
+        test("XML comments are ignored", () -> require(xml("<mapper namespace=\"Example\"><!-- SELECT * FROM products WHERE title='${keyword}' --><select id=\"all\">SELECT * FROM products</select></mapper>").findings().isEmpty(), "Comments must not generate findings"));
+        test("MyBatis CDATA SQL is analyzed", () -> require(!xml("<mapper namespace=\"Example\"><select id=\"search\"><![CDATA[SELECT * FROM products WHERE title='${keyword}']]></select></mapper>").findings().isEmpty(), "CDATA SQL must be analyzed"));
+        test("Every dynamic ORDER BY token requires an allowlist", AnalyzerTests::xmlOrderBy);
+        test("MyBatis WHERE fragments require an allowlist", AnalyzerTests::xmlWhereFragment);
+        test("MyBatis value names do not imply SQL structure", AnalyzerTests::xmlValueNamedSort);
+        test("MyBatis mixed encoded substitutions remain visible", AnalyzerTests::xmlMixedEncoding);
+        test("XML-looking strings inside CDATA remain SQL text", AnalyzerTests::xmlCdataMarkup);
+        test("Mapper attributes are not reported as SQL locations", AnalyzerTests::xmlAttributeLocation);
+        test("XML external entities are never resolved", AnalyzerTests::externalXmlEntity);
+        test("Malformed mapper XML is reported", () -> require(!xml("<mapper><select id=\"x\">SELECT ${x}</mapper>").issues().isEmpty(), "Malformed XML must produce issue"));
         test("Project traversal excludes generated directories", AnalyzerTests::projectTraversal);
         test("An empty source directory is disclosed", AnalyzerTests::emptyDirectory);
         test("Project traversal does not follow symlinks", AnalyzerTests::symlinkTraversal);
@@ -231,6 +246,7 @@ public final class AnalyzerTests {
     }
 
     private static AnalysisResult java(String source) { return new JavaSqlAnalyzer().analyze(SOURCE, source); }
+    private static AnalysisResult xml(String source) { return new MyBatisXmlAnalyzer().analyze(Path.of("ExampleMapper.xml"), source); }
     private static void risky(String source) {
         AnalysisResult result = java(source);
         require(result.issues().isEmpty(), "Unexpected parse issue: " + result.issues());
@@ -322,6 +338,14 @@ public final class AnalyzerTests {
         require(actualStartLine == finding.originalStartLine(), "Review line numbering must match the source substring");
     }
 
+    private static void mapperDoctype() throws Exception {
+        AnalysisResult unsafe = xml(Files.readString(Path.of("samples/vulnerable/ProductMapper.xml")));
+        require(unsafe.issues().isEmpty(), "Standard MyBatis DOCTYPE must not require fetching DTD: " + unsafe.issues());
+        require(!unsafe.findings().isEmpty(), "DTD-bearing mapper must be analyzed");
+        AnalysisResult safe = xml(Files.readString(Path.of("samples/safe/ProductMapper.xml")));
+        require(safe.issues().isEmpty() && safe.findings().isEmpty(), "Bound/choose mapper must remain clear");
+    }
+
     private static void projectTraversal() throws Exception {
         Path root = Files.createTempDirectory("injacking-traversal-test-");
         try {
@@ -353,6 +377,59 @@ public final class AnalyzerTests {
         String html = ReportExporter.toHtml(report);
         require(html.contains("불완전 검사"), "Analysis issues must be visible in the report status");
         require(!html.contains("<strong>검사 완료</strong>"), "Incomplete analysis cannot be labeled completed");
+    }
+
+    private static void externalXmlEntity() throws Exception {
+        Path secret = Files.createTempFile("injacking-entity-test-", ".txt");
+        try {
+            Files.writeString(secret, "SELECT * FROM secrets WHERE value='${externalEntityValue}'");
+            String source = "<!DOCTYPE mapper [<!ENTITY injected SYSTEM \"" + secret.toUri()
+                + "\">]><mapper namespace=\"Example\"><select id=\"x\">&injected;</select></mapper>";
+            AnalysisResult result = xml(source);
+            require(result.findings().stream().noneMatch(f -> f.reason().contains("externalEntityValue")), "External entity content must never be read");
+            require(!result.issues().isEmpty(), "Unsupported custom entities should be visible to the user");
+        } finally { Files.deleteIfExists(secret); }
+    }
+
+    private static void xmlOrderBy() {
+        List<Finding> findings = xml("<mapper namespace=\"Example\"><select id=\"list\">SELECT * FROM products ORDER BY ${s} ${d}</select></mapper>").findings();
+        require(findings.size() == 2, "Both dynamic sort tokens should be reviewed");
+        for (Finding finding : findings) {
+            String guidance = finding.recommendation().toLowerCase();
+            require(guidance.contains("허용") || guidance.contains("allowlist"), "Sort directions cannot be fixed by value binding: " + finding.recommendation());
+        }
+    }
+
+    private static void xmlWhereFragment() {
+        for (String clause : List.of("WHERE ${predicate}", "WHERE id=1 AND ${predicate}", "SET ${assignment}")) {
+            AnalysisResult result = xml("<mapper><select id=\"x\">SELECT * FROM products " + clause + "</select></mapper>");
+            require(result.findings().size() == 1, "Expected one SQL fragment: " + clause);
+            require(result.findings().get(0).recommendation().contains("허용"), "SQL fragments cannot be replaced with value binding: " + clause);
+        }
+    }
+
+    private static void xmlValueNamedSort() {
+        AnalysisResult result = xml("<mapper><select id=\"x\">SELECT * FROM products WHERE sort_order=${sortOrder}</select></mapper>");
+        require(result.findings().size() == 1, "The raw value must be reported");
+        require(result.findings().get(0).ruleId().equals("MYBATIS-SUBSTITUTION"), "A value named sortOrder is still a data value");
+    }
+
+    private static void xmlMixedEncoding() {
+        AnalysisResult result = xml("<mapper><select id=\"x\">SELECT * FROM products WHERE a='${a}' AND b='&#36;{b}'</select></mapper>");
+        require(!result.findings().isEmpty(), "The literal substitution must be reported");
+        require(!result.issues().isEmpty(), "An encoded substitution needs an analysis issue even when other tokens were found");
+    }
+
+    private static void xmlCdataMarkup() {
+        AnalysisResult result = xml("<mapper><select id=\"x\"><![CDATA[SELECT * FROM products WHERE note='<!-- ${keyword} -->']]></select></mapper>");
+        require(result.issues().isEmpty(), "Valid CDATA must remain analyzable");
+        require(result.findings().size() == 1, "XML-looking text inside CDATA is not an XML comment");
+    }
+
+    private static void xmlAttributeLocation() {
+        AnalysisResult result = xml("<mapper>\n<select id=\"x\" databaseId=\"${keyword}\">\nSELECT * FROM products WHERE title='${keyword}'\n</select>\n</mapper>");
+        require(result.findings().size() == 1, "Only SQL text, not an identical attribute value, is a finding");
+        require(result.findings().get(0).line() == 3, "The finding must point at the SQL text");
     }
 
     private static void symlinkTraversal() throws Exception {
@@ -396,17 +473,18 @@ public final class AnalyzerTests {
 
     private static void safeSamples() throws Exception {
         ScanReport report = new ProjectScanner().scan(Path.of("samples/safe"), () -> false, ignored -> {});
-        require(report.scannedFiles().size() == 2, "Expected two safe sample files");
+        require(report.scannedFiles().size() == 3, "Expected three safe sample files");
         require(report.issues().isEmpty(), "Safe samples must parse: " + report.issues());
         require(report.findings().isEmpty(), "Remediated samples should have no findings: " + report.findings());
     }
 
     private static void vulnerableSamples() throws Exception {
         ScanReport report = new ProjectScanner().scan(Path.of("samples/vulnerable"), () -> false, ignored -> {});
-        require(report.scannedFiles().size() == 2, "Expected two vulnerable sample files");
+        require(report.scannedFiles().size() == 3, "Expected three vulnerable sample files");
         require(report.issues().isEmpty(), "Vulnerable samples must parse: " + report.issues());
         require(report.findings().stream().anyMatch(f -> f.file().getFileName().toString().equals("ProductSearchRepository.java")), "Search scenario missing");
         require(report.findings().stream().anyMatch(f -> f.file().getFileName().toString().equals("ProductListRepository.java")), "Sort scenario missing");
+        require(report.findings().stream().anyMatch(f -> f.file().getFileName().toString().equals("ProductMapper.xml")), "Mapper scenario missing");
     }
 
     private static void reportEscaping() throws Exception {

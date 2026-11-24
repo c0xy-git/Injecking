@@ -21,13 +21,13 @@ public final class ProjectScanner {
         Path root = input.toAbsolutePath().normalize();
         if (!Files.exists(root, LinkOption.NOFOLLOW_LINKS)) throw new IOException("경로가 존재하지 않습니다: " + root);
         if (Files.isSymbolicLink(root)) throw new IOException("심볼릭 링크 대신 실제 파일이나 폴더를 선택하세요.");
-        if (!Files.isDirectory(root) && !supported(root)) throw new IOException("Java 소스(.java) 또는 프로젝트 폴더를 선택하세요.");
+        if (!Files.isDirectory(root) && !supported(root)) throw new IOException("Java 소스(.java), MyBatis XML(.xml), 프로젝트 폴더를 선택하세요.");
         List<Path> candidates = new ArrayList<>();
         List<ScanIssue> issues = new ArrayList<>();
         int[] skipped = {0};
         boolean[] limited = {false};
         BooleanSupplier stop = () -> cancelled.getAsBoolean() || Thread.currentThread().isInterrupted();
-        progress.accept("검사할 Java 파일을 찾고 있습니다…");
+        progress.accept("검사할 Java · XML 파일을 찾고 있습니다…");
         Files.walkFileTree(root, new SimpleFileVisitor<>() {
             @Override public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) {
                 if (stop.getAsBoolean()) return FileVisitResult.TERMINATE;
@@ -54,6 +54,7 @@ public final class ProjectScanner {
         List<Path> scanned = new ArrayList<>();
         List<Finding> findings = new ArrayList<>();
         JavaSqlAnalyzer java = new JavaSqlAnalyzer();
+        MyBatisXmlAnalyzer xml = new MyBatisXmlAnalyzer();
         JavaSourceIndex index = new JavaSourceIndex();
         for (Path file : candidates) {
             if (stop.getAsBoolean()) break;
@@ -68,7 +69,8 @@ public final class ProjectScanner {
             progress.accept("검사 중 " + (scanned.size() + 1) + "/" + candidates.size() + " · " + file.getFileName());
             try {
                 String source = readSource(file);
-                AnalysisResult result = java.analyze(file, source, index);
+                AnalysisResult result = file.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".java")
+                        ? java.analyze(file, source, index) : xml.analyze(file, source);
                 scanned.add(file); findings.addAll(result.findings()); issues.addAll(result.issues());
             } catch (CharacterCodingException ex) {
                 skipped[0]++; issues.add(new ScanIssue(file, "UTF-8 파일이 아닙니다. UTF-8로 변환 후 재검사하세요."));
@@ -77,7 +79,7 @@ public final class ProjectScanner {
             }
         }
         if (scanned.isEmpty() && issues.isEmpty() && !stop.getAsBoolean()) {
-            issues.add(new ScanIssue(root, "검사할 Java 파일이 없습니다. 소스가 있는 폴더를 선택하세요."));
+            issues.add(new ScanIssue(root, "검사할 Java 또는 MyBatis XML 파일이 없습니다. 소스가 있는 폴더를 선택하세요."));
         }
         findings.sort(Comparator.comparing(Finding::severity).thenComparing(f -> f.file().toString()).thenComparingInt(Finding::line));
         return new ScanReport(root, scanned, findings, issues, skipped[0],
@@ -86,7 +88,7 @@ public final class ProjectScanner {
 
     private static boolean supported(Path file) {
         String name = file.getFileName().toString().toLowerCase(Locale.ROOT);
-        return name.endsWith(".java");
+        return name.endsWith(".java") || name.endsWith(".xml");
     }
 
     private static String readSource(Path file) throws IOException {
