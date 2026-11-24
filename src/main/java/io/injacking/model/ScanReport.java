@@ -11,4 +11,6 @@ public record ScanReport(Path root, List<Path> scannedFiles, List<Finding> findi
         findings = List.copyOf(findings);
         issues = List.copyOf(issues);
     }
+    public long highCount() { return findings.stream().filter(f -> f.severity() == Severity.HIGH).count(); }
+    public long mediumCount() { return findings.stream().filter(f -> f.severity() == Severity.MEDIUM).count(); }
 }

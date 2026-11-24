@@ -21,7 +21,7 @@ public final class ProjectScanner {
         Path root = input.toAbsolutePath().normalize();
         if (!Files.exists(root, LinkOption.NOFOLLOW_LINKS)) throw new IOException("경로가 존재하지 않습니다: " + root);
         if (Files.isSymbolicLink(root)) throw new IOException("심볼릭 링크 대신 실제 파일이나 폴더를 선택하세요.");
-        if (!Files.isDirectory(root) && !supported(root)) throw new IOException("Java 파일이나 프로젝트 폴더를 선택하세요.");
+        if (!Files.isDirectory(root) && !supported(root)) throw new IOException("Java 소스(.java) 또는 프로젝트 폴더를 선택하세요.");
         List<Path> candidates = new ArrayList<>();
         List<ScanIssue> issues = new ArrayList<>();
         int[] skipped = {0};
@@ -38,6 +38,7 @@ public final class ProjectScanner {
                 if (stop.getAsBoolean()) return FileVisitResult.TERMINATE;
                 if (attrs.isSymbolicLink()) { skipped[0]++; return FileVisitResult.CONTINUE; }
                 if (!attrs.isRegularFile() || !supported(file)) return FileVisitResult.CONTINUE;
+                if (candidates.size() >= MAX_FILES) { limited[0] = true; return FileVisitResult.TERMINATE; }
                 if (attrs.size() > MAX_FILE_BYTES) {
                     skipped[0]++; issues.add(new ScanIssue(file, "2 MiB 크기 제한을 초과하여 제외했습니다."));
                 } else candidates.add(file);
@@ -53,12 +54,21 @@ public final class ProjectScanner {
         List<Path> scanned = new ArrayList<>();
         List<Finding> findings = new ArrayList<>();
         JavaSqlAnalyzer java = new JavaSqlAnalyzer();
+        JavaSourceIndex index = new JavaSourceIndex();
+        for (Path file : candidates) {
+            if (stop.getAsBoolean()) break;
+            if (!file.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".java")) continue;
+            progress.accept("호출 관계 수집 중 · " + file.getFileName());
+            try { index.add(readSource(file)); }
+            catch (IOException ignored) { /* Reported by the normal analysis pass below. */ }
+        }
+        if (index.limited()) issues.add(new ScanIssue(root, "메서드 반환값 요약의 크기 제한에 도달했습니다. 요약하지 못한 호출은 안전하다고 가정하지 않고 미확인 값으로 처리합니다."));
         for (Path file : candidates) {
             if (stop.getAsBoolean()) break;
             progress.accept("검사 중 " + (scanned.size() + 1) + "/" + candidates.size() + " · " + file.getFileName());
             try {
                 String source = readSource(file);
-                AnalysisResult result = java.analyze(file, source);
+                AnalysisResult result = java.analyze(file, source, index);
                 scanned.add(file); findings.addAll(result.findings()); issues.addAll(result.issues());
             } catch (CharacterCodingException ex) {
                 skipped[0]++; issues.add(new ScanIssue(file, "UTF-8 파일이 아닙니다. UTF-8로 변환 후 재검사하세요."));
@@ -66,7 +76,10 @@ public final class ProjectScanner {
                 skipped[0]++; issues.add(new ScanIssue(file, "분석 실패: " + ex.getClass().getSimpleName() + " · " + ex.getMessage()));
             }
         }
-        findings.sort(Comparator.comparing(Finding::file).thenComparingInt(Finding::line));
+        if (scanned.isEmpty() && issues.isEmpty() && !stop.getAsBoolean()) {
+            issues.add(new ScanIssue(root, "검사할 Java 파일이 없습니다. 소스가 있는 폴더를 선택하세요."));
+        }
+        findings.sort(Comparator.comparing(Finding::severity).thenComparing(f -> f.file().toString()).thenComparingInt(Finding::line));
         return new ScanReport(root, scanned, findings, issues, skipped[0],
                 (System.nanoTime() - started) / 1_000_000, stop.getAsBoolean());
     }
