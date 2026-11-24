@@ -19,7 +19,13 @@ import java.util.regex.Pattern;
 
 /** Parse-only, local data-flow analysis. Never compiles or runs inspected code. */
 public final class JavaSqlAnalyzer {
+    private static final Set<String> JDBC_SINKS = Set.of("execute", "executeQuery", "executeUpdate",
+            "executeLargeUpdate", "addBatch");
+    private static final Set<String> SPRING_SINKS = Set.of("query", "queryForObject", "queryForList",
+            "queryForMap", "queryForRowSet", "queryForStream", "update", "batchUpdate", "execute");
+    private static final Set<String> ANNOTATIONS = Set.of("Select", "Update", "Insert", "Delete");
     private static final Pattern SQL_START = Pattern.compile("(?is).*\\b(SELECT|INSERT|UPDATE|DELETE|WITH|CALL|MERGE|CREATE|ALTER|DROP)\\b.*");
+    private static final Pattern MYBATIS = Pattern.compile("\\$\\{([^}]+)}");
 
     public AnalysisResult analyze(Path file, String source) {
         return analyze(file, source, null);
@@ -146,6 +152,8 @@ public final class JavaSqlAnalyzer {
         private Map<String, String> typeBounds = new HashMap<>();
         private Set<String> mutableFields = new HashSet<>();
         private long nextHeapId;
+        private final Set<String> emitted = new HashSet<>();
+        private boolean mybatisImported;
         private final JavaSourceIndex index;
         private String owner = "";
         private String packageName;
@@ -171,6 +179,7 @@ public final class JavaSqlAnalyzer {
             this.index = index;
             packageName = unit.getPackageName() == null ? "" : unit.getPackageName().toString();
             imports = unit.getImports().stream().filter(i -> !i.isStatic()).map(i -> i.getQualifiedIdentifier().toString()).toList();
+            mybatisImported = unit.getImports().stream().anyMatch(i -> i.getQualifiedIdentifier().toString().startsWith("org.apache.ibatis.annotations."));
         }
 
         @Override public Void scan(Tree tree, Void unused) {
@@ -738,6 +747,22 @@ public final class JavaSqlAnalyzer {
             for (String name : before.keySet()) values.put(name, Value.merge(before.get(name), values.get(name)));
         }
 
+        @Override public Void visitAnnotation(AnnotationTree node, Void unused) {
+            String annotation = node.getAnnotationType().toString();
+            String simple = annotation.substring(annotation.lastIndexOf('.') + 1);
+            if (ANNOTATIONS.contains(simple) && (mybatisImported || annotation.startsWith("org.apache.ibatis.annotations."))) {
+                for (ExpressionTree argument : node.getArguments()) {
+                    ExpressionTree expression = argument instanceof AssignmentTree assignment ? assignment.getExpression() : argument;
+                    Value sql = Value.literal("");
+                    if (expression instanceof NewArrayTree array && array.getInitializers() != null)
+                        for (ExpressionTree item : array.getInitializers()) sql = sql.plus(evaluate(item)).plus(Value.literal(" "));
+                    else sql = evaluate(expression);
+                    if (MYBATIS.matcher(sql.text()).find()) addMyBatis(node, sql);
+                }
+            }
+            return super.visitAnnotation(node, unused);
+        }
+
         @Override public Void visitMethodInvocation(MethodInvocationTree node, Void unused) {
             String method = methodName(node);
             ExpressionTree receiver = receiver(node);
@@ -746,6 +771,13 @@ public final class JavaSqlAnalyzer {
             List<Value> arguments = node.getArguments().stream().map(this::evaluate).toList();
             String root = rootVariable(receiver);
             boolean builder = root != null && typeOf(root).matches(".*String(Buffer|Builder).*?");
+            if (!summarizing && !node.getArguments().isEmpty() && isSink(node)) {
+                ExpressionTree argument = node.getArguments().get(0);
+                Value sql = evaluate(argument);
+                // Callback-style template APIs do not take a SQL string.
+                if (sql.dynamic() && !(argument instanceof LambdaExpressionTree) && !(argument instanceof MemberReferenceTree)
+                        && !(argument instanceof NewClassTree)) addSql(node, sql);
+            }
             super.visitMethodInvocation(node, unused);
             if (builder && !isNestedReceiver() && receiverBefore != null) {
                 Value content = appended != null ? appended : Value.unknown("mutatedBuilder");
@@ -936,6 +968,28 @@ public final class JavaSqlAnalyzer {
         private boolean isNestedReceiver() {
             TreePath parent = getCurrentPath().getParentPath();
             return parent != null && parent.getLeaf() instanceof MemberSelectTree;
+        }
+
+        private boolean isSink(MethodInvocationTree call) {
+            String name = methodName(call);
+            ExpressionTree receiver = receiver(call);
+            if (receiver == null) return false;
+            String type = inferredType(receiver);
+            String lowerType = type.toLowerCase(Locale.ROOT);
+            boolean jdbc = lowerType.matches(".*(?:^|[.$])(?:statement|preparedstatement|callablestatement)$")
+                    || type.endsWith("Statement");
+            boolean connection = type.endsWith("Connection");
+            boolean spring = type.contains("JdbcTemplate") || type.contains("JdbcOperations")
+                    || type.contains("NamedParameterJdbc");
+            boolean jpa = type.endsWith("EntityManager") || type.endsWith("Session");
+            if (JDBC_SINKS.contains(name) && jdbc) return true;
+            if ((name.equals("prepareStatement") || name.equals("prepareCall")) && connection) return true;
+            if (SPRING_SINKS.contains(name) && spring) return true;
+            if ((name.equals("createQuery") || name.equals("createNativeQuery") || name.equals("createSQLQuery")) && jpa) return true;
+            // Unresolved receivers are considered only when the argument itself contains a SQL command.
+            boolean knownMethod = JDBC_SINKS.contains(name) || SPRING_SINKS.contains(name) || name.equals("prepareStatement") || name.equals("prepareCall")
+                    || name.equals("createNativeQuery") || name.equals("createSQLQuery") || name.equals("createQuery");
+            return type.isEmpty() && knownMethod && SQL_START.matcher(evaluate(call.getArguments().get(0)).text()).matches();
         }
 
         private String inferredType(ExpressionTree expression) {
@@ -1372,6 +1426,99 @@ public final class JavaSqlAnalyzer {
                 offset = matcher.end();
             }
             return result.plus(Value.literal(format.text().substring(offset)));
+        }
+
+        private void addSql(MethodInvocationTree call, Value sql) {
+            boolean resolvedReceiver = !inferredType(receiver(call)).isEmpty();
+            boolean order = dynamicOrdering(sql);
+            boolean identifier = dynamicIdentifier(sql.text());
+            String rule = order ? "JAVA-DYNAMIC-ORDER" : identifier ? "JAVA-DYNAMIC-IDENTIFIER" : "JAVA-DYNAMIC-SQL";
+            if (!emitted.add(rule + ":" + start(call))) return;
+            Tree snippet = enclosingStatement(call);
+            SourceSnippet context = sourceContext(snippet, sql);
+            List<String> trace = new ArrayList<>(sql.trace());
+            trace.add(line(call) + "행: " + methodName(call) + "의 SQL 인자로 전달");
+            String reason = order
+                    ? "ORDER BY / GROUP BY 뒤에 동적으로 구성한 SQL 조각이 전달됩니다. 정렬 열·방향은 ? 값 바인딩으로 대체할 수 없어, 외부 입력을 그대로 사용하면 SQL 구조가 변경될 수 있습니다."
+                    : identifier ? "테이블·열 이름 또는 SQL 조건 구문 자리에 동적 문자열이 들어갑니다. SQL 식별자와 구문은 ? 값 바인딩으로 대체할 수 없습니다. 외부 입력으로 SQL 구조를 구성하는지 확인하세요."
+                    : "동적 값이 SQL 문자열에 포함된 채 " + methodName(call) + "에 전달됩니다. 이 값이 외부 입력에서 오면 SQL 명령의 의미가 바뀔 수 있습니다. PreparedStatement를 생성하더라도 생성 전에 문자열을 연결하면 보호되지 않습니다.";
+            String recommendation = order
+                    ? "열 이름과 ASC/DESC를 각각 고정된 허용 값으로 매핑하세요. 검색 조건 값은 별도로 바인딩하세요. 아래 예시는 실제 스키마·입력 변수에 맞춰 검토 후 적용해야 합니다."
+                    : identifier ? "허용한 테이블·열 또는 고정 SQL 템플릿만 선택하도록 매핑하세요. SQL 구조를 허용 목록으로 제한하고 조건 값만 별도로 바인딩하세요. 아래 예시는 실제 스키마에 맞춰 검토 후 적용해야 합니다."
+                    : "SQL 텍스트와 입력 값을 분리하고 PreparedStatement, JdbcTemplate, JPA의 매개변수 바인딩을 사용하세요. 아래 예시는 타입·리소스 수명·실제 API에 맞춰 검토 후 적용해야 합니다.";
+            if (!resolvedReceiver) reason += " 호출 객체의 타입을 확인하지 못했으므로 실제 DB 호출인지 추가로 확인하세요.";
+            findings.add(new Finding(rule, Severity.HIGH, resolvedReceiver && !sql.trace().isEmpty() ? Confidence.HIGH : Confidence.MEDIUM,
+                    file, line(call), column(call), endLine(snippet), order ? "동적 정렬 / 식별자 삽입" : identifier ? "동적 SQL 식별자 / 구문 삽입" : "SQL 문자열에 동적 값 삽입",
+                    reason, recommendation, context.code(), "", trace, context.startLine()));
+        }
+
+        private void addMyBatis(AnnotationTree annotation, Value sql) {
+            boolean order = Pattern.compile("(?is)\\b(?:ORDER|GROUP)\\s+BY\\b[^;]*\\$\\{").matcher(sql.text()).find();
+            boolean identifier = dynamicIdentifier(sql.text());
+            String rule = order ? "MYBATIS-DYNAMIC-ORDER" : identifier ? "MYBATIS-DYNAMIC-IDENTIFIER" : "MYBATIS-RAW-SUBSTITUTION";
+            if (!emitted.add(rule + ":" + start(annotation))) return;
+            findings.add(new Finding(rule, Severity.HIGH, Confidence.HIGH, file, line(annotation), column(annotation),
+                    endLine(annotation), order ? "MyBatis 동적 정렬 삽입" : identifier ? "MyBatis 동적 SQL 식별자 삽입" : "MyBatis ${} 원문 치환",
+                    "MyBatis ${...}는 값을 SQL 원문에 그대로 삽입합니다. 외부 입력이 전달되는지 확인해야 합니다.",
+                    order ? "정렬 열과 방향은 허용 목록으로 고정 SQL을 선택하세요. 식별자에는 #{}를 사용할 수 없습니다."
+                            : identifier ? "테이블·열과 SQL 구문은 허용 목록으로 고정 SQL을 선택하세요. 식별자에는 #{}를 사용할 수 없습니다. 조건 값은 별도로 바인딩하세요."
+                            : "값에는 #{...} 매개변수 바인딩을 사용하세요. 문자열 따옴표를 제거하고 LIKE 패턴은 바인딩 값에서 구성하세요.",
+                    extract(annotation), "", List.of(line(annotation) + "행: MyBatis SQL 애너테이션 ${} 확인"), line(annotation)));
+        }
+
+        private boolean dynamicOrdering(Value sql) {
+            StringBuilder prefix = new StringBuilder();
+            for (Part part : sql.parts()) {
+                if (part.dynamic && Pattern.compile("(?is).*\\b(?:ORDER|GROUP)\\s+BY\\b(?:(?!\\b(?:LIMIT|OFFSET|WHERE|HAVING|FETCH)\\b).)*$").matcher(prefix).matches()) return true;
+                prefix.append(part.dynamic ? " dynamic " : part.text);
+            }
+            return false;
+        }
+
+        private boolean dynamicIdentifier(String sql) {
+            return Pattern.compile("(?is)\\b(?:FROM|JOIN|UPDATE|INTO|TABLE|SELECT|WHERE|AND|OR|HAVING|SET)\\s+(?:DISTINCT\\s+)?(?:[a-z_][\\w$]*\\.)?\\$\\{")
+                    .matcher(sql).find()
+                    || Pattern.compile("(?is)\\bSELECT\\s+(?:(?!\\bFROM\\b).)*,\\s*\\$\\{").matcher(sql).find()
+                    || sql.stripLeading().startsWith("${");
+        }
+
+        private Tree enclosingStatement(Tree fallback) {
+            for (TreePath path = getCurrentPath(); path != null; path = path.getParentPath()) {
+                Tree tree = path.getLeaf();
+                if (tree instanceof ExpressionStatementTree || tree instanceof VariableTree || tree instanceof ReturnTree) return tree;
+                if (tree instanceof MethodTree || tree instanceof BlockTree) break;
+            }
+            return fallback;
+        }
+
+        private record SourceSnippet(String code, int startLine) {}
+
+        private SourceSnippet sourceContext(Tree statement, Value sql) {
+            int firstLine = line(statement);
+            int lastLine = endLine(statement);
+            long methodBodyStart = -1;
+            for (TreePath path = getCurrentPath(); path != null; path = path.getParentPath()) {
+                if (path.getLeaf() instanceof MethodTree method && method.getBody() != null) {
+                    methodBodyStart = start(method.getBody());
+                    break;
+                }
+            }
+            if (methodBodyStart < 0) return new SourceSnippet(extract(statement), firstLine);
+            for (String step : sql.trace()) {
+                if (!(step.contains("값 구성") || step.contains("재할당") || step.contains("문자열 누적") || step.contains("값 누적"))) continue;
+                int separator = step.indexOf('행');
+                if (separator < 1) continue;
+                int candidate;
+                try { candidate = Integer.parseInt(step.substring(0, separator)); }
+                catch (NumberFormatException ignored) { continue; }
+                long offset = unit.getLineMap().getStartPosition(candidate);
+                if (candidate < firstLine && lastLine - candidate < 40 && offset > methodBodyStart) firstLine = candidate;
+            }
+            if (firstLine == line(statement)) return new SourceSnippet(extract(statement), firstLine);
+            long start = unit.getLineMap().getStartPosition(firstLine);
+            long end = positions.getEndPosition(unit, statement);
+            if (start < 0 || end < start || end > source.length()) return new SourceSnippet(extract(statement), line(statement));
+            return new SourceSnippet(source.substring((int) start, (int) end), firstLine);
         }
 
         private long start(Tree tree) { return positions.getStartPosition(unit, tree); }
