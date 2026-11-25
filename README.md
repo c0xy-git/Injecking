@@ -28,7 +28,7 @@
 
 ## 서비스 소개
 
-INJACKING은 Java 코드와 MyBatis XML에서 SQL Injection 위험 후보를 찾아 원본 코드와 수정 예시를 비교하는 로컬 정적 분석 도구입니다.
+INJACKING은 Java와 MyBatis XML의 SQL Injection 위험 후보를 찾고, Swing 화면과 HTML 보고서에서 원본 코드와 수정 예시를 비교하는 로컬 정적 분석 도구입니다.
 
 ## 시작하기
 
@@ -37,6 +37,7 @@ JDK 17 이상이 필요합니다. 프로젝트 루트에서 실행합니다.
 ```sh
 sh build.sh
 java -jar build/injacking.jar --scan samples/vulnerable --json report.json --html report.html
+java -jar build/injacking.jar --demo
 ```
 
 Windows에서는 `build.bat`으로 빌드할 수 있습니다. 회귀 테스트는 `sh test.sh`, Windows에서는 `test.bat`을 실행합니다.
