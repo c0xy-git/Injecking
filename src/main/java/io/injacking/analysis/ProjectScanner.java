@@ -13,6 +13,8 @@ import java.util.function.*;
 public final class ProjectScanner {
     public static final long MAX_FILE_BYTES = 2 * 1024 * 1024;
     public static final int MAX_FILES = 10_000;
+    private static final int INDEX_BATCH_FILES = 32;
+    private static final int INDEX_BATCH_CHARACTERS = 512 * 1024;
     private static final Set<String> EXCLUDED = Set.of(".git", ".svn", ".hg", ".idea", ".gradle",
             "target", "build", "out", "bin", "node_modules", ".settings");
 
@@ -56,13 +58,25 @@ public final class ProjectScanner {
         JavaSqlAnalyzer java = new JavaSqlAnalyzer();
         MyBatisXmlAnalyzer xml = new MyBatisXmlAnalyzer();
         JavaSourceIndex index = new JavaSourceIndex();
+        List<String> batch = new ArrayList<>(INDEX_BATCH_FILES);
+        int batchCharacters = 0;
         for (Path file : candidates) {
             if (stop.getAsBoolean()) break;
             if (!file.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".java")) continue;
             progress.accept("호출 관계 수집 중 · " + file.getFileName());
-            try { index.add(readSource(file)); }
+            try {
+                String source = readSource(file);
+                if (batch.size() == INDEX_BATCH_FILES || batchCharacters + source.length() > INDEX_BATCH_CHARACTERS) {
+                    index.addSources(batch);
+                    batch.clear();
+                    batchCharacters = 0;
+                }
+                batch.add(source);
+                batchCharacters += source.length();
+            }
             catch (IOException ignored) { /* Reported by the normal analysis pass below. */ }
         }
+        if (!stop.getAsBoolean()) index.addSources(batch);
         if (index.limited()) issues.add(new ScanIssue(root, "메서드 반환값 요약의 크기 제한에 도달했습니다. 요약하지 못한 호출은 안전하다고 가정하지 않고 미확인 값으로 처리합니다."));
         for (Path file : candidates) {
             if (stop.getAsBoolean()) break;

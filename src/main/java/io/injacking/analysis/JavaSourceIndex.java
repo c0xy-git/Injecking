@@ -7,6 +7,7 @@ import com.sun.source.util.TreeScanner;
 import javax.tools.*;
 import java.net.URI;
 import java.util.*;
+import java.util.regex.Pattern;
 
 /** Bounded source metadata for return-value summaries; no attribution, compilation or execution. */
 final class JavaSourceIndex {
@@ -17,29 +18,62 @@ final class JavaSourceIndex {
     }
     record SourceMethod(SourceClass owner, MethodInfo method) {}
     record ParsedMethod(MethodTree tree, List<VariableTree> fields) {}
+    private record SummarySource(List<String> fields, String method) {}
+    private static final int MAX_BATCH_ERRORS = 100;
+    private static final int MAX_PARSED_SUMMARIES = 32;
+    private static final int MAX_CACHEABLE_SUMMARY_CHARACTERS = 16_000;
+    private static final Pattern TYPE_ARGUMENTS = Pattern.compile("<.*>");
     private final Map<String, SourceClass> classes = new HashMap<>();
     private final Set<String> ambiguous = new HashSet<>();
+    private final Map<SummarySource, ParsedMethod> parsedSummaries = new LinkedHashMap<>(MAX_PARSED_SUMMARIES, 0.75f, true);
     private int retainedCharacters;
     private boolean limited;
 
-    void add(String source) {
+    void addSources(List<String> sources) {
+        if (sources.isEmpty()) return;
         JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
         if (compiler == null) return;
-        JavaFileObject input = new SimpleJavaFileObject(URI.create("string:///Summary.java"), JavaFileObject.Kind.SOURCE) {
-            @Override public CharSequence getCharContent(boolean ignoreEncodingErrors) { return source; }
-        };
-        try (StandardJavaFileManager manager = compiler.getStandardFileManager(null, Locale.ROOT, null)) {
-            DiagnosticCollector<JavaFileObject> diagnostics = new DiagnosticCollector<>();
-            JavacTask task = (JavacTask) compiler.getTask(null, manager, diagnostics,
-                    List.of("-proc:none", "-Xlint:none"), null, List.of(input));
-            List<CompilationUnitTree> units = new ArrayList<>();
-            task.parse().forEach(units::add);
-            // Broken files cannot establish proof that a call returns a safe value.
-            if (diagnostics.getDiagnostics().stream().noneMatch(d -> d.getKind() == Diagnostic.Kind.ERROR))
-                units.forEach(this::add);
-        } catch (Exception | StackOverflowError ignored) {
-            // The normal file analyzer reports parse/read errors; unresolved summaries stay unknown.
+        if (!indexBatch(compiler, sources) && sources.size() > 1) {
+            // A parser failure in one file must not prevent its neighbors from being indexed.
+            for (String source : sources) indexBatch(compiler, List.of(source));
         }
+    }
+
+    private boolean indexBatch(JavaCompiler compiler, List<String> sources) {
+        List<JavaFileObject> inputs = new ArrayList<>(sources.size());
+        for (String source : sources) {
+            URI name = URI.create("string:///Summary" + inputs.size() + ".java");
+            inputs.add(new SimpleJavaFileObject(name, JavaFileObject.Kind.SOURCE) {
+                @Override public CharSequence getCharContent(boolean ignoreEncodingErrors) { return source; }
+            });
+        }
+        Set<URI> malformed = new HashSet<>();
+        int[] errors = {0};
+        DiagnosticListener<JavaFileObject> diagnostics = diagnostic -> {
+            if (diagnostic.getKind() == Diagnostic.Kind.ERROR) {
+                errors[0]++;
+                JavaFileObject source = diagnostic.getSource();
+                malformed.add(source == null ? null : source.toUri());
+            }
+        };
+        List<CompilationUnitTree> units = new ArrayList<>();
+        try (StandardJavaFileManager manager = compiler.getStandardFileManager(null, Locale.ROOT, null)) {
+            JavacTask task = (JavacTask) compiler.getTask(null, manager, diagnostics,
+                    List.of("-proc:none", "-Xlint:none", "-Xmaxerrs", String.valueOf(MAX_BATCH_ERRORS)), null, inputs);
+            task.parse().forEach(units::add);
+        } catch (Exception | StackOverflowError ignored) {
+            return false;
+        }
+        // A full diagnostic budget can hide errors in later files. Retry each file independently.
+        if (malformed.contains(null) || sources.size() > 1 && errors[0] >= MAX_BATCH_ERRORS) return false;
+        for (CompilationUnitTree unit : units) {
+            if (malformed.contains(unit.getSourceFile().toUri())) continue;
+            try { add(unit); }
+            catch (RuntimeException | StackOverflowError ignored) {
+                // Keep valid neighboring files eligible for indexing.
+            }
+        }
+        return true;
     }
 
     void add(CompilationUnitTree unit) {
@@ -109,7 +143,7 @@ final class JavaSourceIndex {
 
     String resolveType(String type, String owner, String packageName, List<String> imports) {
         if (type == null || type.isEmpty()) return "";
-        String raw = type.replaceAll("<.*>", "").replace("$", ".");
+        String raw = (type.indexOf('<') < 0 ? type : TYPE_ARGUMENTS.matcher(type).replaceAll("")).replace('$', '.');
         if (get(raw) != null) return raw;
         for (String scope = owner; scope != null && !scope.isEmpty();) {
             if (get(scope + "." + raw) != null) return scope + "." + raw;
@@ -132,17 +166,35 @@ final class JavaSourceIndex {
     SourceMethod method(String owner, String name, int arity) {
         SourceClass type = get(owner);
         if (type == null) return null;
-        List<MethodInfo> matches = type.methods().stream().filter(m -> m.name().equals(name) && m.arity() == arity).toList();
-        // Without type attribution, equally sized overloads must remain unresolved.
-        return matches.size() == 1 ? new SourceMethod(type, matches.get(0)) : null;
+        MethodInfo match = null;
+        for (MethodInfo method : type.methods()) {
+            if (method.arity() != arity || !method.name().equals(name)) continue;
+            // Without type attribution, equally sized overloads must remain unresolved.
+            if (match != null) return null;
+            match = method;
+        }
+        return match == null ? null : new SourceMethod(type, match);
     }
 
-    static ParsedMethod parse(SourceMethod target) {
-        // Retaining javac AST nodes across files also retains each compiler's name table/context.
-        // Keep detached text in the index and parse only summaries that are actually requested.
+    ParsedMethod parsedMethod(SourceMethod target) {
+        // An AST depends on the generated source. Resolution and return evaluation still use the caller's context.
+        SummarySource key = new SummarySource(target.owner().fields(), target.method().source());
+        ParsedMethod cached = parsedSummaries.get(key);
+        if (cached != null) return cached;
+        ParsedMethod parsed = parse(key);
+        if (parsed != null && key.method().length() + key.fields().stream().mapToInt(String::length).sum()
+                <= MAX_CACHEABLE_SUMMARY_CHARACTERS) {
+            // ASTs retain javac data. Bound the number and size of cached summaries per scan.
+            if (parsedSummaries.size() >= MAX_PARSED_SUMMARIES) parsedSummaries.remove(parsedSummaries.keySet().iterator().next());
+            parsedSummaries.put(key, parsed);
+        }
+        return parsed;
+    }
+
+    private static ParsedMethod parse(SummarySource summary) {
         JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
         if (compiler == null) return null;
-        String source = "class Summary {\n" + String.join("\n", target.owner().fields()) + "\n" + target.method().source() + "\n}";
+        String source = "class Summary {\n" + String.join("\n", summary.fields()) + "\n" + summary.method() + "\n}";
         JavaFileObject input = new SimpleJavaFileObject(URI.create("string:///Summary.java"), JavaFileObject.Kind.SOURCE) {
             @Override public CharSequence getCharContent(boolean ignoreEncodingErrors) { return source; }
         };

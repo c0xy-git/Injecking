@@ -159,6 +159,7 @@ public final class AnalyzerTests {
         test("Recursive summaries remain conservative", () -> risky(helperJdbc("private static String choose(String input) { return choose(input); }", "choose(keyword)")));
         test("Lambda returns cannot terminate the enclosing method", () -> risky(jdbc("java.util.function.Supplier<String> supplier=()->{return \"fixed\";}; statement.executeQuery(\"SELECT * FROM products WHERE title='\"+keyword+\"'\");")));
         test("Cross-file source summaries track safe and risky returns", AnalyzerTests::crossFileSummary);
+        test("A malformed Java file does not establish or suppress neighboring summaries", AnalyzerTests::batchSummaryDiagnostics);
         test("Qualified static final fields establish constant branches", () -> safe("import java.sql.*; class Settings { static final int LIMIT=29; static final boolean TRUSTED=LIMIT+1==30; } class Example { void run(Statement statement,String keyword) throws Exception { String value=Settings.TRUSTED ? \"fixed\" : keyword; statement.executeQuery(\"SELECT * FROM products WHERE title='\"+value+\"'\"); } }"));
         test("Qualified mutable fields cannot establish constant branches", () -> risky("import java.sql.*; class Settings { static boolean TRUSTED=true; } class Example { void run(Statement statement,String keyword) throws Exception { String value=Settings.TRUSTED ? \"fixed\" : keyword; statement.executeQuery(\"SELECT * FROM products WHERE title='\"+value+\"'\"); } }"));
         test("Spring JdbcTemplate query", () -> risky("import org.springframework.jdbc.core.JdbcTemplate; class Example { JdbcTemplate jdbcTemplate; void search(String keyword) { jdbcTemplate.queryForList(\"SELECT * FROM products WHERE title='\" + keyword + \"'\"); } }"));
@@ -243,6 +244,40 @@ public final class AnalyzerTests {
             Files.writeString(helper, "package shared; public final class Helper { public static String select(String input) { return input; } }");
             ScanReport risky = new ProjectScanner().scan(root, () -> false, ignored -> {});
             require(risky.issues().isEmpty() && risky.findings().size() == 1, "Input must survive a cross-file helper");
+        } finally { removeTree(root); }
+    }
+
+    private static void batchSummaryDiagnostics() throws Exception {
+        Path root = Files.createTempDirectory("injacking-batch-test-");
+        try {
+            Path broken = root.resolve("Broken.java");
+            Files.writeString(broken, "class Broken { static String select(String input) { return \"fixed\"; } void bad( { } }");
+            Files.writeString(root.resolve("Valid.java"), "class Valid { static String select(String input) { return \"fixed\"; } }");
+            Files.writeString(root.resolve("Repository.java"), """
+                    import java.sql.Statement;
+                    class Repository {
+                        void first(Statement statement, String input) throws Exception {
+                            statement.executeQuery("SELECT * FROM products WHERE title='" + Broken.select(input) + "'");
+                        }
+                        void second(Statement statement, String input) throws Exception {
+                            statement.executeQuery("SELECT * FROM products WHERE title='" + Valid.select(input) + "'");
+                        }
+                    }
+                    """);
+            ScanReport report = new ProjectScanner().scan(root, () -> false, ignored -> {});
+            require(!report.issues().isEmpty() && report.issues().stream().allMatch(issue -> issue.file().equals(broken)),
+                    "Only the malformed source should have parse issues: " + report.issues());
+            require(report.findings().size() == 1 && report.findings().get(0).line() == 4,
+                    "Only the unverified helper should produce a finding: " + report.findings());
+
+            Path manyErrors = root.resolve("AErrors.java");
+            StringBuilder malformed = new StringBuilder("class AErrors {\n");
+            for (int i = 0; i < 120; i++) malformed.append("int field").append(i).append(" = ;\n");
+            Files.writeString(manyErrors, malformed.append("}\n"));
+            ScanReport saturated = new ProjectScanner().scan(root, () -> false, ignored -> {});
+            require(saturated.findings().equals(report.findings()) && saturated.issues().stream().anyMatch(issue -> issue.file().equals(broken))
+                            && saturated.issues().stream().anyMatch(issue -> issue.file().equals(manyErrors)),
+                    "A full parser diagnostic budget must not conceal errors in later files or change findings");
         } finally { removeTree(root); }
     }
 

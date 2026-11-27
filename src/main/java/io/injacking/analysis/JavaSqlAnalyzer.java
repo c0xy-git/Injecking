@@ -23,6 +23,8 @@ public final class JavaSqlAnalyzer {
             "executeLargeUpdate", "addBatch");
     private static final Set<String> SPRING_SINKS = Set.of("query", "queryForObject", "queryForList",
             "queryForMap", "queryForRowSet", "queryForStream", "update", "batchUpdate", "execute");
+    private static final Set<String> CONNECTION_SINKS = Set.of("prepareStatement", "prepareCall");
+    private static final Set<String> JPA_SINKS = Set.of("createQuery", "createNativeQuery", "createSQLQuery");
     private static final Set<String> ANNOTATIONS = Set.of("Select", "Update", "Insert", "Delete");
     private static final Pattern SQL_START = Pattern.compile("(?is).*\\b(SELECT|INSERT|UPDATE|DELETE|WITH|CALL|MERGE|CREATE|ALTER|DROP)\\b.*");
     private static final Pattern MYBATIS = Pattern.compile("\\$\\{([^}]+)}");
@@ -47,6 +49,7 @@ public final class JavaSqlAnalyzer {
             Iterable<? extends CompilationUnitTree> units = task.parse();
             SourcePositions positions = Trees.instance(task).getSourcePositions();
             for (CompilationUnitTree unit : units) {
+                if (!mayContainSqlSite(unit)) continue;
                 JavaSourceIndex index = projectIndex == null ? new JavaSourceIndex() : projectIndex;
                 if (projectIndex == null && diagnostics.getDiagnostics().stream().noneMatch(d -> d.getKind() == Diagnostic.Kind.ERROR)) index.add(unit);
                 new Scanner(file, source, unit, positions, findings, index).scan(unit, null);
@@ -60,6 +63,44 @@ public final class JavaSqlAnalyzer {
                 .forEach(d -> issues.add(new ScanIssue(file, "Java 구문 오류 (" + d.getLineNumber() + "행): "
                         + d.getMessage(Locale.ROOT))));
         return new AnalysisResult(findings, issues);
+    }
+
+    private static boolean sqlMethod(String name) {
+        return JDBC_SINKS.contains(name) || SPRING_SINKS.contains(name)
+                || CONNECTION_SINKS.contains(name) || JPA_SINKS.contains(name);
+    }
+
+    private static String methodName(MethodInvocationTree call) {
+        return call.getMethodSelect() instanceof MemberSelectTree select
+                ? select.getIdentifier().toString() : call.getMethodSelect().toString();
+    }
+
+    private static String simpleName(String qualified) {
+        return qualified.substring(qualified.lastIndexOf('.') + 1);
+    }
+
+    private static boolean mayContainSqlSite(CompilationUnitTree unit) {
+        class Sites extends TreeScanner<Void, Void> {
+            private boolean found;
+
+            @Override public Void scan(Tree tree, Void unused) {
+                return found ? null : super.scan(tree, unused);
+            }
+
+            @Override public Void visitMethodInvocation(MethodInvocationTree call, Void unused) {
+                found = !call.getArguments().isEmpty() && sqlMethod(methodName(call));
+                return found ? null : super.visitMethodInvocation(call, unused);
+            }
+
+            @Override public Void visitAnnotation(AnnotationTree annotation, Void unused) {
+                found = ANNOTATIONS.contains(simpleName(annotation.getAnnotationType().toString()));
+                return found ? null : super.visitAnnotation(annotation, unused);
+            }
+        }
+        Sites sites = new Sites();
+        try { sites.scan(unit, null); }
+        catch (StackOverflowError ignored) { return true; } // Let the bounded data-flow walker handle deep trees.
+        return sites.found;
     }
 
     private record Part(String text, boolean dynamic) {}
@@ -169,7 +210,6 @@ public final class JavaSqlAnalyzer {
         private final Deque<ExitScope> exitScopes = new ArrayDeque<>();
         private Value returned;
         private Set<String> activeSummaries = new HashSet<>();
-        private Map<JavaSourceIndex.SourceMethod, JavaSourceIndex.ParsedMethod> parsedSummaries = new LinkedHashMap<>();
         private Map<String, Boolean> summaryEffects = new HashMap<>();
         private boolean externalEffects;
         private final Set<String> localClasses = new HashSet<>();
@@ -749,8 +789,7 @@ public final class JavaSqlAnalyzer {
 
         @Override public Void visitAnnotation(AnnotationTree node, Void unused) {
             String annotation = node.getAnnotationType().toString();
-            String simple = annotation.substring(annotation.lastIndexOf('.') + 1);
-            if (ANNOTATIONS.contains(simple) && (mybatisImported || annotation.startsWith("org.apache.ibatis.annotations."))) {
+            if (ANNOTATIONS.contains(simpleName(annotation)) && (mybatisImported || annotation.startsWith("org.apache.ibatis.annotations."))) {
                 for (ExpressionTree argument : node.getArguments()) {
                     ExpressionTree expression = argument instanceof AssignmentTree assignment ? assignment.getExpression() : argument;
                     Value sql = Value.literal("");
@@ -972,6 +1011,7 @@ public final class JavaSqlAnalyzer {
 
         private boolean isSink(MethodInvocationTree call) {
             String name = methodName(call);
+            if (!sqlMethod(name)) return false;
             ExpressionTree receiver = receiver(call);
             if (receiver == null) return false;
             String type = inferredType(receiver);
@@ -983,13 +1023,11 @@ public final class JavaSqlAnalyzer {
                     || type.contains("NamedParameterJdbc");
             boolean jpa = type.endsWith("EntityManager") || type.endsWith("Session");
             if (JDBC_SINKS.contains(name) && jdbc) return true;
-            if ((name.equals("prepareStatement") || name.equals("prepareCall")) && connection) return true;
+            if (CONNECTION_SINKS.contains(name) && connection) return true;
             if (SPRING_SINKS.contains(name) && spring) return true;
-            if ((name.equals("createQuery") || name.equals("createNativeQuery") || name.equals("createSQLQuery")) && jpa) return true;
+            if (JPA_SINKS.contains(name) && jpa) return true;
             // Unresolved receivers are considered only when the argument itself contains a SQL command.
-            boolean knownMethod = JDBC_SINKS.contains(name) || SPRING_SINKS.contains(name) || name.equals("prepareStatement") || name.equals("prepareCall")
-                    || name.equals("createNativeQuery") || name.equals("createSQLQuery") || name.equals("createQuery");
-            return type.isEmpty() && knownMethod && SQL_START.matcher(evaluate(call.getArguments().get(0)).text()).matches();
+            return type.isEmpty() && SQL_START.matcher(evaluate(call.getArguments().get(0)).text()).matches();
         }
 
         private String inferredType(ExpressionTree expression) {
@@ -1333,19 +1371,14 @@ public final class JavaSqlAnalyzer {
             try {
                 JavaSourceIndex.SourceMethod holder = new JavaSourceIndex.SourceMethod(type,
                         new JavaSourceIndex.MethodInfo("__fields", 0, Set.of(), "static Object __fields() { return null; }"));
-                JavaSourceIndex.ParsedMethod parsed = parsedSummaries.get(holder);
-                if (parsed == null) {
-                    parsed = JavaSourceIndex.parse(holder);
-                    if (parsed == null) return Value.unknown(name);
-                    if (parsedSummaries.size() >= 16) parsedSummaries.clear();
-                    parsedSummaries.put(holder, parsed);
-                }
+                JavaSourceIndex.ParsedMethod parsed = index.parsedMethod(holder);
+                if (parsed == null) return Value.unknown(name);
                 for (VariableTree field : parsed.fields()) if (field.getName().contentEquals(name)
                         && field.getModifiers().getFlags().containsAll(Set.of(javax.lang.model.element.Modifier.STATIC, javax.lang.model.element.Modifier.FINAL))
                         && field.getInitializer() != null && Set.of("String", "java.lang.String", "boolean", "byte", "short", "int", "long", "float", "double", "char").contains(field.getType().toString())) {
                     Scanner child = new Scanner(file, source, unit, positions, new ArrayList<>(), index);
                     child.summaryDepth = summaryDepth + 1; child.summarizing = true;
-                    child.activeSummaries = activeSummaries; child.parsedSummaries = parsedSummaries;
+                    child.activeSummaries = activeSummaries;
                     child.budget = budget;
                     child.owner = type.name(); child.packageName = type.packageName(); child.imports = type.imports();
                     return coerce(child.evaluate(field.getInitializer()), field.getType().toString());
@@ -1363,19 +1396,14 @@ public final class JavaSqlAnalyzer {
         private Value summarize(JavaSourceIndex.SourceMethod target, List<Value> arguments) {
             String key = summaryKey(target);
             if (summaryDepth >= 8 || !activeSummaries.add(key)) return Value.unknown("recursiveCall");
-            JavaSourceIndex.ParsedMethod parsed = parsedSummaries.get(target);
-            if (parsed == null) {
-                parsed = JavaSourceIndex.parse(target);
-                if (parsed == null) { activeSummaries.remove(key); return Value.unknown("unparsedSummary"); }
-                if (parsedSummaries.size() >= 16) parsedSummaries.clear();
-                parsedSummaries.put(target, parsed);
-            }
             try {
+                JavaSourceIndex.ParsedMethod parsed = index.parsedMethod(target);
+                if (parsed == null) return Value.unknown("unparsedSummary");
                 // TreePathScanner.scan(TreePath) resets its internal path; use a separate walker
                 // so a nested summary cannot destroy the caller's traversal context.
                 Scanner child = new Scanner(file, source, unit, positions, new ArrayList<>(), index);
                 child.summaryDepth = summaryDepth + 1; child.summarizing = true;
-                child.activeSummaries = activeSummaries; child.parsedSummaries = parsedSummaries;
+                child.activeSummaries = activeSummaries;
                 child.budget = budget;
                 child.summaryEffects = summaryEffects;
                 child.owner = target.owner().name(); child.packageName = target.owner().packageName(); child.imports = target.owner().imports();
@@ -1640,9 +1668,6 @@ public final class JavaSqlAnalyzer {
         private String extract(Tree tree) {
             long start = start(tree), end = positions.getEndPosition(unit, tree);
             return start >= 0 && end >= start && end <= source.length() ? source.substring((int) start, (int) end) : tree.toString();
-        }
-        private static String methodName(MethodInvocationTree call) {
-            return call.getMethodSelect() instanceof MemberSelectTree s ? s.getIdentifier().toString() : call.getMethodSelect().toString();
         }
         private static ExpressionTree receiver(MethodInvocationTree call) {
             return call.getMethodSelect() instanceof MemberSelectTree select ? select.getExpression() : null;
